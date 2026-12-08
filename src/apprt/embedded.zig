@@ -1988,9 +1988,14 @@ pub const CAPI = struct {
     /// Tick the event loop. This should be called whenever the "wakeup"
     /// callback is invoked for the runtime.
     export fn ghostty_app_tick(v: *App) void {
-        v.core_app.tick() catch |err| {
+        // A bounded tick returns control to the host's event loop between
+        // batches so saturated terminal output can't starve input. When
+        // messages may remain, ask the host for another tick.
+        const more = v.core_app.tickBounded() catch |err| more: {
             log.err("error app tick err={}", .{err});
+            break :more false;
         };
+        if (more) v.wakeup();
     }
 
     /// Return the userdata associated with the app.

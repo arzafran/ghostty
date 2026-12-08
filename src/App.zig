@@ -241,10 +241,29 @@ pub fn destroy(self: *App) void {
 /// Tick ticks the app loop. This will drain our mailbox and process those
 /// events. This should be called by the application runtime on every loop
 /// tick.
+///
+/// This runs until the mailbox is empty, so a runtime whose main thread
+/// also services input should call `tickBounded` instead.
 pub fn tick(self: *App) !void {
-    // Drain our mailbox
-    try self.drainMailbox();
+    while (try self.tickBounded()) {}
 }
+
+/// Like `tick`, but processes at most `max_mailbox_messages_per_tick`
+/// messages. Returns true if the mailbox may still hold messages, in which
+/// case the runtime must schedule another tick itself, because producers
+/// only wake the runtime when they push.
+///
+/// Producer threads refill the bounded mailbox while we drain it, so an
+/// unbounded drain can stay inside one tick for as long as output stays
+/// saturated and starve the runtime's input handling.
+pub fn tickBounded(self: *App) !bool {
+    return try self.drainMailbox(max_mailbox_messages_per_tick);
+}
+
+/// The most messages one bounded tick handles. This is the depth of the
+/// mailbox, so one tick can empty a full queue but never keep going while
+/// producers refill it.
+pub const max_mailbox_messages_per_tick = Mailbox.queue_capacity;
 
 /// Update the configuration associated with the app. This can only be
 /// called from the main thread. The caller owns the config memory. The
@@ -376,19 +395,35 @@ pub fn needsConfirmQuit(self: *const App) bool {
     return false;
 }
 
-/// Drain the mailbox.
-fn drainMailbox(self: *App) !void {
-    while (self.mailbox.pop(global.io())) |message| {
+/// Drain up to `max` messages from the mailbox. Returns true if the cap
+/// was reached, meaning messages may remain.
+fn drainMailbox(self: *App, max: usize) !bool {
+    return self.drainMailboxWith(max, handleMessage);
+}
+
+fn handleMessage(self: *App, message: Message) !void {
+    switch (message) {
+        .surface_message => |msg| try self.surfaceMessage(msg.surface_id, msg.message),
+    }
+}
+
+fn drainMailboxWith(
+    self: *App,
+    max: usize,
+    comptime handle: fn (*App, Message) anyerror!void,
+) !bool {
+    var handled: usize = 0;
+    while (handled < max) : (handled += 1) {
+        const message = self.mailbox.pop(global.io()) orelse return false;
         if (comptime std.log.logEnabled(.debug, .app)) {
             switch (message) {
                 // these tend to be way too verbose for normal debugging
                 else => log.debug("mailbox message={t}", .{message}),
             }
         }
-        switch (message) {
-            .surface_message => |msg| try self.surfaceMessage(msg.surface_id, msg.message),
-        }
+        try handle(self, message);
     }
+    return true;
 }
 
 pub fn focusSurface(self: *App, surface: *Surface) void {
@@ -660,7 +695,9 @@ pub const Message = union(enum) {
 /// Mailbox is the way that other threads send the app thread messages.
 pub const Mailbox = struct {
     /// The type used for sending messages to the app thread.
-    pub const Queue = BlockingQueue(Message, 64);
+    /// The number of messages the queue holds before producers block.
+    pub const queue_capacity = 64;
+    pub const Queue = BlockingQueue(Message, queue_capacity);
 
     rt_app: *apprt.App,
     mailbox: *Queue,
@@ -722,6 +759,40 @@ fn testWakeup(_: ?*anyopaque) callconv(.c) void {}
 
 fn testAction(_: *apprt.App, _: apprt.Target.C, _: apprt.Action.C) callconv(.c) bool {
     return true;
+}
+
+var test_handled: usize = 0;
+
+fn testHandle(_: *App, _: Message) anyerror!void {
+    test_handled += 1;
+}
+
+test "bounded drain leaves messages for the next tick" {
+    var app: App = undefined;
+    try app.init(std.testing.allocator);
+    defer {
+        app.surfaces.deinit(std.testing.allocator);
+        app.font_grid_set.deinit();
+    }
+
+    const total = 10;
+    for (0..total) |_| {
+        const n = app.mailbox.push(global.io(), .{ .surface_message = .{
+            .surface_id = 1,
+            .message = .{ .close = {} },
+        } }, .instant);
+        try std.testing.expect(n > 0);
+    }
+
+    test_handled = 0;
+    try std.testing.expect(try app.drainMailboxWith(4, testHandle));
+    try std.testing.expectEqual(4, test_handled);
+    try std.testing.expectEqual(total - 4, app.mailbox.len);
+
+    // A cap above what's left empties the queue and reports it empty.
+    try std.testing.expect(!try app.drainMailboxWith(total, testHandle));
+    try std.testing.expectEqual(total, test_handled);
+    try std.testing.expectEqual(0, app.mailbox.len);
 }
 
 test "surface registry mutations are serialized" {
