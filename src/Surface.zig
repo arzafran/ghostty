@@ -6804,12 +6804,36 @@ fn completeClipboardPaste(
         self.alloc.free(v);
     };
 
+    // Coalesce bracketed paste fragments (`\x1b[200~`, payload, `\x1b[201~`) into
+    // a single contiguous PTY write so TUIs with short read/escape timeouts never
+    // receive the opening marker and payload split across separate writes.
+    var total_len: usize = 0;
+    var non_empty_count: usize = 0;
+    var single_vec: []const u8 = &.{};
     for (vecs) |vec| if (vec.len > 0) {
+        total_len += vec.len;
+        non_empty_count += 1;
+        single_vec = vec;
+    };
+
+    if (non_empty_count == 1) {
         self.queueIo(try termio.Message.writeReq(
             self.alloc,
-            vec,
+            single_vec,
         ), .unlocked);
-    };
+    } else if (total_len > 0) {
+        const combined = try self.alloc.alloc(u8, total_len);
+        defer self.alloc.free(combined);
+        var offset: usize = 0;
+        for (vecs) |vec| if (vec.len > 0) {
+            @memcpy(combined[offset..][0..vec.len], vec);
+            offset += vec.len;
+        };
+        self.queueIo(try termio.Message.writeReq(
+            self.alloc,
+            combined,
+        ), .unlocked);
+    }
 }
 
 fn completeTextInput(
