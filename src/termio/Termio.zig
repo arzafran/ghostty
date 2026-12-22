@@ -1453,6 +1453,49 @@ test "vt snapshot: refused when no offset describes the screen" {
     try expectSnapshotJoins(&t.io.terminal, snapshot, "");
 }
 
+test "vt snapshot: refused while an earlier chunk is not parsed" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var t: TestTermio = undefined;
+    try t.init(alloc);
+    defer t.deinit(alloc);
+
+    // Two threads can be in processOutput at once, and the one with the later
+    // offset can parse first. Here the second chunk arrives while the first
+    // one is still in the tee, which gives the same order on one thread.
+    const Tee = struct {
+        io: *Termio,
+        offsets: [2]u64 = undefined,
+        count: usize = 0,
+        between: SnapshotVtError!VtSnapshot = error.OutOfMemory,
+
+        fn cb(ud: ?*anyopaque, _: [*]const u8, _: usize, offset: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.offsets[self.count] = offset;
+            self.count += 1;
+            if (self.count > 1) return;
+            self.io.processOutput("second");
+            self.between = self.io.snapshotVt(testing.allocator, 0);
+        }
+    };
+    var tee: Tee = .{ .io = &t.io };
+    t.io.pty_tee_cb = &Tee.cb;
+    t.io.pty_tee_userdata = &tee;
+
+    t.io.processOutput("one ");
+    try testing.expectEqual([2]u64{ 0, 4 }, tee.offsets);
+    if (tee.between) |snapshot| {
+        alloc.free(snapshot.vt);
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.ChunkInProgress, err);
+
+    const settled = try t.io.snapshotVt(alloc, 0);
+    defer alloc.free(settled.vt);
+    try testing.expectEqual(10, settled.offset);
+    try expectSnapshotJoins(&t.io.terminal, settled, "");
+}
+
 test "vt snapshot: colors and attributes" {
     try testSnapshotRoundTrip(
         // A changed palette, foreground and background.
