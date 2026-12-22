@@ -101,6 +101,13 @@ output_received: std.atomic.Value(u64) = .init(0),
 /// but not parsed yet.
 output_parsed: u64 = 0,
 
+/// Fork: the end offset of the furthest chunk that was parsed. Protected by
+/// the renderer mutex. Chunks get their offsets before they take the mutex,
+/// so with two threads in `processOutput` a later chunk can be parsed first.
+/// Chunks never overlap, so this equals `output_parsed` exactly when no
+/// earlier chunk is missing.
+output_parsed_end: u64 = 0,
+
 /// Fork: how many chunks are partly parsed. Protected by the renderer mutex.
 /// Parsing releases that mutex when a mailbox is full, so another thread can
 /// hold it while the terminal reflects only part of a chunk.
@@ -894,6 +901,7 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
     defer self.output_parsing -= 1;
     self.processOutputLocked(buf);
     self.output_parsed += buf.len;
+    self.output_parsed_end = @max(self.output_parsed_end, offset + buf.len);
 }
 
 /// Fork: the terminal as VT bytes, with the position in the output it
@@ -913,9 +921,10 @@ pub const VtSnapshot = struct {
 };
 
 pub const SnapshotVtError = Allocator.Error || error{
-    /// A chunk is partly parsed, so no offset describes the screen. The
-    /// caller must not wait for it: the parser can be waiting for the
-    /// caller's own thread to drain the app mailbox.
+    /// A chunk is partly parsed, or was overtaken by a later one, so no
+    /// offset describes the screen. The caller must not wait for it: the
+    /// parser can be waiting for the caller's own thread to drain the app
+    /// mailbox.
     ChunkInProgress,
 
     /// The output so far ends inside an escape sequence too long to keep.
@@ -939,7 +948,8 @@ pub fn snapshotVt(
 
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
-    if (self.output_parsing > 0) return error.ChunkInProgress;
+    if (self.output_parsing > 0 or
+        self.output_parsed != self.output_parsed_end) return error.ChunkInProgress;
 
     formatVtSnapshot(
         &self.terminal,
