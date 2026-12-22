@@ -26,6 +26,15 @@ const compat_file = @import("../lib/compat/file.zig");
 
 const log = std.log.scoped(.io_exec);
 
+/// Fork: receives every output chunk before it is parsed. The last argument
+/// is the offset of the chunk's first byte in the surface's output.
+pub const PtyTeeCallback = *const fn (?*anyopaque, [*]const u8, usize, u64) callconv(.c) void;
+
+/// Fork: the most bytes of an unfinished escape sequence to keep for
+/// `snapshotVt`. Longer ones are only large payloads such as images and
+/// clipboard writes; no snapshot can be taken until they end.
+const continuation_max_bytes = 64 * 1024;
+
 /// Mutex state argument for queueMessage.
 pub const MutexState = enum { locked, unlocked };
 
@@ -74,8 +83,28 @@ manual_linefeed_mode: std.atomic.Value(bool) = .{ .raw = false },
 /// identical grid by construction. Both fields are read on the IO read
 /// thread; install once from `apprt.embedded` after surface create and
 /// leave alone for the surface's lifetime.
-pty_tee_cb: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void = null,
+pty_tee_cb: ?PtyTeeCallback = null,
 pty_tee_userdata: ?*anyopaque = null,
+
+/// Fork: how many output bytes `processOutput` has been given, whether or
+/// not a tee was installed at the time. A chunk's offset is the value before
+/// the chunk is added. The count starts at zero with each Termio and never
+/// goes backwards.
+///
+/// This is atomic because an embedder can call `processOutput` while the
+/// read thread is also in it (seeding a revived surface), and a lost update
+/// would shift every later offset.
+output_received: std.atomic.Value(u64) = .init(0),
+
+/// Fork: how many output bytes the terminal reflects. Protected by the
+/// renderer mutex. It trails `output_received` by the chunks that were teed
+/// but not parsed yet.
+output_parsed: u64 = 0,
+
+/// Fork: how many chunks are partly parsed. Protected by the renderer mutex.
+/// Parsing releases that mutex when a mailbox is full, so another thread can
+/// hold it while the terminal reflects only part of a chunk.
+output_parsing: u32 = 0,
 
 /// The stream parser. This parses the stream of escape codes and so on
 /// from the child process and calls callbacks in the stream handler.
@@ -359,12 +388,17 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .size = opts.size,
         .backend = backend,
         .mailbox = opts.mailbox,
-        .terminal_stream = .init(.{
-            .allocator = alloc,
-            .handler = handler,
-        }),
+        .terminal_stream = initStream(alloc, handler),
         .thread_enter_state = thread_enter_state,
     };
+}
+
+fn initStream(alloc: Allocator, handler: StreamHandler) StreamHandler.Stream {
+    return .init(.{
+        .allocator = alloc,
+        .handler = handler,
+        .continuation_max_bytes = continuation_max_bytes,
+    });
 }
 
 pub fn deinit(self: *Termio) void {
@@ -849,13 +883,123 @@ pub fn processOutput(self: *Termio, buf: []const u8) void {
     // read thread; the embedder owns thread safety for any cross-thread
     // hand-off. Tee fires for every byte the read thread produces,
     // regardless of mode.
-    if (self.pty_tee_cb) |cb| cb(self.pty_tee_userdata, buf.ptr, buf.len);
+    const offset = self.output_received.fetchAdd(buf.len, .monotonic);
+    if (self.pty_tee_cb) |cb| cb(self.pty_tee_userdata, buf.ptr, buf.len, offset);
 
     // We are modifying terminal state from here on out and we need
     // the lock to grab our read data.
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
+    self.output_parsing += 1;
+    defer self.output_parsing -= 1;
     self.processOutputLocked(buf);
+    self.output_parsed += buf.len;
+}
+
+/// Fork: the terminal as VT bytes, with the position in the output it
+/// reflects.
+pub const VtSnapshot = struct {
+    /// Owned by the caller, allocated with the allocator given to
+    /// `snapshotVt`.
+    vt: []u8,
+
+    /// The offset of the first output byte the snapshot does not reflect, in
+    /// the same count the tee callback reports.
+    offset: u64,
+
+    /// The grid the bytes are laid out for.
+    cols: terminalpkg.size.CellCountInt,
+    rows: terminalpkg.size.CellCountInt,
+};
+
+pub const SnapshotVtError = Allocator.Error || error{
+    /// A chunk is partly parsed, so no offset describes the screen. The
+    /// caller must not wait for it: the parser can be waiting for the
+    /// caller's own thread to drain the app mailbox.
+    ChunkInProgress,
+
+    /// The output so far ends inside an escape sequence too long to keep.
+    SequenceTooLong,
+};
+
+/// Fork: format the active screen and at most `scrollback_rows` rows above it
+/// so that a new terminal of the same size, with stock settings, reaches the
+/// same state by parsing the result and then the output from
+/// `VtSnapshot.offset` on.
+///
+/// Must be called without the renderer mutex held. A chunk that was teed but
+/// is waiting for the mutex is not part of the result, and `offset` says so.
+pub fn snapshotVt(
+    self: *Termio,
+    alloc: Allocator,
+    scrollback_rows: usize,
+) SnapshotVtError!VtSnapshot {
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    if (self.output_parsing > 0) return error.ChunkInProgress;
+
+    formatVtSnapshot(
+        &self.terminal,
+        scrollback_rows,
+        &builder.writer,
+    ) catch return error.OutOfMemory;
+
+    // The output can end inside an escape sequence or a UTF-8 codepoint.
+    // Those bytes are parsed but left no mark on the screen, so a receiver
+    // needs them to make sense of the bytes at `offset`.
+    self.terminal_stream.writeContinuation(&builder.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.ContinuationUnavailable => return error.SequenceTooLong,
+        error.ContinuationDisabled => unreachable,
+    };
+
+    return .{
+        .vt = try builder.toOwnedSlice(),
+        .offset = self.output_parsed,
+        .cols = self.terminal.cols,
+        .rows = self.terminal.rows,
+    };
+}
+
+fn formatVtSnapshot(
+    t: *const terminalpkg.Terminal,
+    scrollback_rows: usize,
+    writer: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    // The formatter writes the modes before the contents, and only those that
+    // differ from this terminal's defaults. The receiver has stock defaults,
+    // so compare with those. The contents need wraparound on, to rebuild
+    // wrapped lines, and insert off, so those two follow the contents. The
+    // copy is shallow and only read.
+    var view = t.*;
+    view.modes.default = .{};
+    view.modes.set(.wraparound, true);
+    view.modes.set(.insert, false);
+
+    const pages = &t.screens.active.pages;
+    const top = pages.getTopLeft(.active);
+    var formatter: terminalpkg.formatter.TerminalFormatter = .init(&view, .{
+        .emit = .vt,
+        // Wrapped rows are written as one line, so that they wrap again.
+        .unwrap = true,
+        // Blank rows at the end are part of the layout.
+        .trim = false,
+        .foreground = t.colors.foreground.get(),
+        .background = t.colors.background.get(),
+    });
+    formatter.extra = .all;
+    formatter.content = .{ .selection = .init(
+        top.up(scrollback_rows) orelse pages.getTopLeft(.screen),
+        pages.getBottomRight(.active).?,
+        false,
+    ) };
+    try formatter.format(writer);
+
+    if (!t.modes.get(.wraparound)) try writer.writeAll("\x1b[?7l");
+    if (t.modes.get(.insert)) try writer.writeAll("\x1b[4h");
 }
 
 /// Process output from readdata but the lock is already held.
@@ -1004,4 +1148,376 @@ pub const ThreadData = struct {
 /// not available on a particular platform.
 pub fn getProcessInfo(self: *Termio, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
     return self.backend.getProcessInfo(info);
+}
+
+/// A Termio with no child process, for tests that feed it output. It is built
+/// by hand because `init` reads global state that tests do not have.
+const TestTermio = struct {
+    mutex: std.Io.Mutex,
+    renderer_state: renderer.State,
+    renderer_wakeup: xev.Async,
+    renderer_mailbox: *renderer.Thread.Mailbox,
+    io: Termio,
+
+    /// Initialized in place, because Termio keeps pointers into itself.
+    fn init(self: *TestTermio, alloc: Allocator) !void {
+        self.mutex = .init;
+        self.renderer_state = .{ .mutex = &self.mutex, .terminal = &self.io.terminal };
+        self.renderer_wakeup = try .init();
+        errdefer self.renderer_wakeup.deinit();
+        self.renderer_mailbox = try .create(alloc);
+        errdefer self.renderer_mailbox.destroy(alloc);
+
+        var mailbox: termio.Mailbox = try .initSPSC(alloc);
+        errdefer mailbox.deinit(alloc);
+        const terminal: terminalpkg.Terminal = try .init(global.io(), alloc, .{
+            .cols = 20,
+            .rows = 5,
+            .default_modes = .{ .grapheme_cluster = true },
+        });
+
+        self.io = .{
+            .alloc = alloc,
+            .terminal = terminal,
+            .backend = .{ .manual = .{ .write_cb = null, .write_userdata = null } },
+            .config = undefined,
+            .renderer_state = &self.renderer_state,
+            .renderer_wakeup = self.renderer_wakeup,
+            .renderer_mailbox = self.renderer_mailbox,
+            // Only used by sequences that report to the app, such as titles.
+            .surface_mailbox = undefined,
+            .size = undefined,
+            .mailbox = mailbox,
+            .terminal_stream = initStream(alloc, .{
+                .alloc = alloc,
+                .termio_mailbox = &self.io.mailbox,
+                .surface_mailbox = undefined,
+                .renderer_state = &self.renderer_state,
+                .renderer_wakeup = self.renderer_wakeup,
+                .renderer_mailbox = self.renderer_mailbox,
+                .size = &self.io.size,
+                .terminal = &self.io.terminal,
+                .osc_color_report_format = .none,
+                .clipboard_write = .deny,
+                .clipboard_write_limit = 0,
+                .enquiry_response = "",
+                .xt_checksum_report = false,
+            }),
+        };
+    }
+
+    fn deinit(self: *TestTermio, alloc: Allocator) void {
+        self.io.terminal_stream.deinit();
+        self.io.terminal.deinit(alloc);
+        self.io.mailbox.deinit(alloc);
+        self.renderer_mailbox.destroy(alloc);
+        self.renderer_wakeup.deinit();
+    }
+};
+
+/// Expect `target` to show what `source` shows in its active area and the
+/// `history` rows above it, and to be in the same state.
+fn expectSameScreen(
+    source: *const terminalpkg.Terminal,
+    target: *const terminalpkg.Terminal,
+    history: usize,
+) !void {
+    const testing = std.testing;
+    try testing.expectEqual(source.screens.active_key, target.screens.active_key);
+
+    const a_pages = &source.screens.active.pages;
+    const b_pages = &target.screens.active.pages;
+    try testing.expectEqual(source.rows + history, b_pages.total_rows);
+    const skipped = a_pages.total_rows - b_pages.total_rows;
+
+    for (0..b_pages.total_rows) |y| for (0..source.cols) |x| {
+        errdefer std.debug.print("mismatch at x={} y={}\n", .{ x, y });
+        const a = a_pages.getCell(.{ .screen = .{
+            .x = @intCast(x),
+            .y = @intCast(skipped + y),
+        } }).?;
+        const b = b_pages.getCell(.{ .screen = .{
+            .x = @intCast(x),
+            .y = @intCast(y),
+        } }).?;
+        const a_page = a.node.page();
+        const b_page = b.node.page();
+
+        try testing.expectEqual(a.row.wrap, b.row.wrap);
+        try testing.expectEqual(a.cell.wide, b.cell.wide);
+        try testing.expectEqual(a.cell.content_tag, b.cell.content_tag);
+        switch (a.cell.content_tag) {
+            .codepoint, .codepoint_grapheme => {
+                try testing.expectEqual(a.cell.codepoint(), b.cell.codepoint());
+                try testing.expect(a.style().eql(b.style()));
+            },
+            .bg_color_palette => try testing.expectEqual(
+                a.cell.content.color_palette,
+                b.cell.content.color_palette,
+            ),
+            .bg_color_rgb => try testing.expectEqual(
+                a.cell.content.color_rgb,
+                b.cell.content.color_rgb,
+            ),
+        }
+        if (a.cell.content_tag == .codepoint_grapheme) try testing.expectEqualSlices(
+            u21,
+            a_page.lookupGrapheme(a.cell).?,
+            b_page.lookupGrapheme(b.cell).?,
+        );
+
+        try testing.expectEqual(a.cell.hyperlink, b.cell.hyperlink);
+        if (a.cell.hyperlink) {
+            const a_link = a_page.hyperlink_set.get(a_page.memory, a_page.lookupHyperlink(a.cell).?);
+            const b_link = b_page.hyperlink_set.get(b_page.memory, b_page.lookupHyperlink(b.cell).?);
+            try testing.expectEqualStrings(
+                a_link.uri.slice(a_page.memory),
+                b_link.uri.slice(b_page.memory),
+            );
+        }
+    };
+
+    const a_cursor = &source.screens.active.cursor;
+    const b_cursor = &target.screens.active.cursor;
+    try testing.expectEqual(a_cursor.x, b_cursor.x);
+    try testing.expectEqual(a_cursor.y, b_cursor.y);
+    try testing.expectEqual(a_cursor.pending_wrap, b_cursor.pending_wrap);
+    try testing.expect(a_cursor.style.eql(b_cursor.style));
+
+    try testing.expectEqual(source.modes.values, target.modes.values);
+    try testing.expectEqual(source.scrolling_region, target.scrolling_region);
+    try testing.expectEqual(source.colors.palette.current, target.colors.palette.current);
+    try testing.expectEqual(source.colors.foreground.get(), target.colors.foreground.get());
+    try testing.expectEqual(source.colors.background.get(), target.colors.background.get());
+}
+
+/// Feed `input` to a terminal set up as Termio does, and expect its snapshot
+/// to rebuild it with `history` rows above the active area.
+fn testSnapshotRoundTrip(
+    input: []const u8,
+    scrollback_rows: usize,
+    history: usize,
+) !void {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var source: terminalpkg.Terminal = try .init(testing.io, alloc, .{
+        .cols = 20,
+        .rows = 5,
+        .max_scrollback_bytes = null,
+        .default_modes = .{ .grapheme_cluster = true, .cursor_blinking = true },
+        .colors = .{
+            .background = .init(.{ .r = 1, .g = 2, .b = 3 }),
+            .foreground = .init(.{ .r = 4, .g = 5, .b = 6 }),
+            .cursor = .unset,
+            .palette = .default,
+        },
+    });
+    defer source.deinit(alloc);
+    var source_stream = source.vtStream();
+    defer source_stream.deinit();
+    source_stream.nextSlice(input);
+
+    var builder: std.Io.Writer.Allocating = .init(alloc);
+    defer builder.deinit();
+    try formatVtSnapshot(&source, scrollback_rows, &builder.writer);
+
+    var target: terminalpkg.Terminal = try .init(testing.io, alloc, .{
+        .cols = 20,
+        .rows = 5,
+        .max_scrollback_bytes = null,
+    });
+    defer target.deinit(alloc);
+    var target_stream = target.vtStream();
+    defer target_stream.deinit();
+    target_stream.nextSlice(builder.writer.buffered());
+
+    try expectSameScreen(&source, &target, history);
+}
+
+/// Parse a snapshot and then `rest` in a new terminal, and expect the screen
+/// that the source has.
+fn expectSnapshotJoins(
+    source: *const terminalpkg.Terminal,
+    snapshot: VtSnapshot,
+    rest: []const u8,
+) !void {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var target: terminalpkg.Terminal = try .init(testing.io, alloc, .{
+        .cols = snapshot.cols,
+        .rows = snapshot.rows,
+    });
+    defer target.deinit(alloc);
+    var stream = target.vtStream();
+    defer stream.deinit();
+    stream.nextSlice(snapshot.vt);
+    stream.nextSlice(rest);
+    try expectSameScreen(source, &target, 0);
+}
+
+test "vt snapshot: tee offsets and the parsed offset" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var t: TestTermio = undefined;
+    try t.init(alloc);
+    defer t.deinit(alloc);
+
+    // Output from before the tee is installed counts too.
+    t.io.processOutput("hello ");
+
+    const Tee = struct {
+        io: *Termio,
+        offsets: [2]u64 = undefined,
+        count: usize = 0,
+        pending: ?VtSnapshot = null,
+
+        /// The tee runs before the chunk is parsed, so a snapshot taken here
+        /// is one with a chunk that was teed but not parsed.
+        fn cb(ud: ?*anyopaque, _: [*]const u8, _: usize, offset: u64) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.offsets[self.count] = offset;
+            self.count += 1;
+            if (self.count == 2) self.pending = self.io.snapshotVt(testing.allocator, 0) catch null;
+        }
+    };
+    var tee: Tee = .{ .io = &t.io };
+    t.io.pty_tee_cb = &Tee.cb;
+    t.io.pty_tee_userdata = &tee;
+
+    t.io.processOutput("world");
+    t.io.processOutput("\r\nagain");
+    try testing.expectEqual([2]u64{ 6, 11 }, tee.offsets);
+
+    const pending = tee.pending orelse return error.TestUnexpectedResult;
+    defer alloc.free(pending.vt);
+    try testing.expectEqual(11, pending.offset);
+    try testing.expectEqual(20, pending.cols);
+    try testing.expectEqual(5, pending.rows);
+    try expectSnapshotJoins(&t.io.terminal, pending, "\r\nagain");
+
+    const settled = try t.io.snapshotVt(alloc, 0);
+    defer alloc.free(settled.vt);
+    try testing.expectEqual(18, settled.offset);
+    try expectSnapshotJoins(&t.io.terminal, settled, "");
+}
+
+test "vt snapshot: output that ends inside a sequence" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Each case is the output before the snapshot and the output after it.
+    for ([_][2][]const u8{
+        .{ "a\x1b[3", "1mred" },
+        .{ "a\x1b", "[1mbold" },
+        .{ "a\xe6\xbc", "\xa2b" },
+        .{ "a\x1b]8;;https://exam", "ple.com\x1b\\b\x1b]8;;\x1b\\" },
+    }) |case| {
+        var t: TestTermio = undefined;
+        try t.init(alloc);
+        defer t.deinit(alloc);
+
+        t.io.processOutput(case[0]);
+        const snapshot = try t.io.snapshotVt(alloc, 0);
+        defer alloc.free(snapshot.vt);
+        try testing.expectEqual(case[0].len, snapshot.offset);
+
+        t.io.processOutput(case[1]);
+        try expectSnapshotJoins(&t.io.terminal, snapshot, case[1]);
+    }
+}
+
+test "vt snapshot: refused when no offset describes the screen" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var t: TestTermio = undefined;
+    try t.init(alloc);
+    defer t.deinit(alloc);
+
+    t.io.output_parsing = 1;
+    try testing.expectError(error.ChunkInProgress, t.io.snapshotVt(alloc, 0));
+    t.io.output_parsing = 0;
+
+    // An APC no one handles, longer than what is kept of a sequence.
+    const payload: [continuation_max_bytes]u8 = @splat('x');
+    t.io.processOutput("a\x1b_");
+    t.io.processOutput(&payload);
+    try testing.expectError(error.SequenceTooLong, t.io.snapshotVt(alloc, 0));
+
+    t.io.processOutput("\x1b\\b");
+    const snapshot = try t.io.snapshotVt(alloc, 0);
+    defer alloc.free(snapshot.vt);
+    try testing.expectEqual(3 + payload.len + 3, snapshot.offset);
+    try expectSnapshotJoins(&t.io.terminal, snapshot, "");
+}
+
+test "vt snapshot: colors and attributes" {
+    try testSnapshotRoundTrip(
+        // A changed palette, foreground and background.
+        "\x1b]4;1;rgb:10/20/30\x1b\\\x1b]10;rgb:aa/bb/cc\x1b\\\x1b]11;rgb:11/22/33\x1b\\" ++
+            "\x1b[1;31mred\x1b[0m \x1b[2;3;4;9mmix\x1b[0m\r\n" ++
+            "\x1b[4:3;58;2;1;2;3;38;2;10;20;30;48;5;200mfancy\x1b[0m plain\r\n" ++
+            // Erased with a background, which leaves cells without text.
+            "ab\x1b[44m\x1b[K\x1b[0m\r\n" ++
+            "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ after\r\n" ++
+            // The pen that later output uses.
+            "\x1b[7;32m",
+        0,
+        0,
+    );
+}
+
+test "vt snapshot: cursor" {
+    try testSnapshotRoundTrip("one\r\ntwo\r\nthree\x1b[2;7H", 0, 0);
+
+    // With a wrap pending at the right edge.
+    try testSnapshotRoundTrip("01234567890123456789", 0, 0);
+
+    // In a scrolling region, in origin mode.
+    try testSnapshotRoundTrip("one\r\ntwo\r\nthree\x1b[2;4r\x1b[?6h\x1b[2;3H", 0, 0);
+}
+
+test "vt snapshot: wide characters" {
+    try testSnapshotRoundTrip("ab\u{6F22}\u{5B57}c\r\n\u{1F600}!", 0, 0);
+
+    // One that does not fit at the end of the row and wraps.
+    try testSnapshotRoundTrip("0123456789012345678\u{6F22}x", 0, 0);
+
+    // One cluster of several codepoints. The source clusters by default, and
+    // a stock terminal does not.
+    try testSnapshotRoundTrip("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}!", 0, 0);
+}
+
+test "vt snapshot: wrapped lines" {
+    const long = "the quick brown fox jumps over the lazy dog";
+    try testSnapshotRoundTrip(long ++ "\r\nnext", 0, 0);
+
+    // The modes that would get in the way of writing the lines again.
+    try testSnapshotRoundTrip(long ++ "\r\nnext\x1b[?7l", 0, 0);
+    try testSnapshotRoundTrip(long ++ "\r\nnext\x1b[4h", 0, 0);
+}
+
+test "vt snapshot: alternate screen" {
+    try testSnapshotRoundTrip(
+        "primary\r\n\x1b[?1049h\x1b[2J\x1b[3;3Halt\x1b[?25l",
+        100,
+        0,
+    );
+}
+
+test "vt snapshot: scrollback limit" {
+    // 30 lines on 5 rows leave 25 rows of history.
+    const lines = comptime lines: {
+        var text: []const u8 = "0";
+        for (1..30) |i| text = text ++ std.fmt.comptimePrint("\r\n{d}", .{i});
+        break :lines text;
+    };
+    try testSnapshotRoundTrip(lines, 0, 0);
+    try testSnapshotRoundTrip(lines, 10, 10);
+    try testSnapshotRoundTrip(lines, 1000, 25);
+
+    // Blank rows at the bottom keep the history where it is.
+    try testSnapshotRoundTrip(lines ++ "\x1b[2;1H\x1b[J", 10, 10);
 }
