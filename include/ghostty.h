@@ -1327,6 +1327,26 @@ GHOSTTY_API ghostty_string_s ghostty_surface_render_grid_json(ghostty_surface_t,
                                                                  uintptr_t,
                                                                  uint64_t,
                                                                  uintptr_t);
+// Fork: the active screen and at most scrollback_rows rows above it as VT
+// bytes. A new terminal of out_cols by out_rows with stock settings that
+// parses them, and then the surface's output from out_offset on, reaches the
+// same screen. out_offset counts like the PTY tee callback's offset: it is
+// how many bytes the terminal had parsed. A chunk the tee has reported but
+// the terminal has not parsed yet is not included.
+//
+// The caller owns the returned string and must free it with
+// ghostty_string_free. Use its len: the bytes can end in an unfinished escape
+// sequence. ptr is NULL, and the out parameters are untouched, when the
+// terminal is between two consistent states. Try again later, and never in a
+// loop on the main thread, because the terminal can be waiting for
+// ghostty_app_tick.
+//
+// Holds the lock the renderer and the parser need while it formats.
+GHOSTTY_API ghostty_string_s ghostty_surface_snapshot_vt(ghostty_surface_t,
+                                                         uintptr_t scrollback_rows,
+                                                         uint64_t* out_offset,
+                                                         uint16_t* out_cols,
+                                                         uint16_t* out_rows);
 GHOSTTY_API void ghostty_surface_set_color_scheme(ghostty_surface_t,
                                                      ghostty_color_scheme_e);
 GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,
@@ -1348,7 +1368,16 @@ GHOSTTY_API void ghostty_surface_process_output(ghostty_surface_t, const char*, 
 // Fork: PTY tee callback. Fires for every byte slice the read thread
 // produces before the VT parser sees it. Set cb=NULL to clear. Callback
 // runs on the IO read thread; embedder owns cross-thread hand-off.
-typedef void (*ghostty_pty_tee_cb)(void* GHOSTTY_NULLABLE userdata, const char* bytes, uintptr_t len);
+//
+// offset is the position of bytes[0] in the surface's output. The count
+// starts at 0 when the surface is created and covers every byte the surface
+// is given, including bytes from before the callback was set and bytes from
+// ghostty_surface_process_output. It never goes backwards for a surface. A
+// new surface, including one that revives an existing PTY, starts at 0 again.
+typedef void (*ghostty_pty_tee_cb)(void* GHOSTTY_NULLABLE userdata,
+                                   const char* bytes,
+                                   uintptr_t len,
+                                   uint64_t offset);
 GHOSTTY_API void ghostty_surface_set_pty_tee_cb(ghostty_surface_t,
                                                 ghostty_pty_tee_cb GHOSTTY_NULLABLE,
                                                 void* GHOSTTY_NULLABLE userdata);

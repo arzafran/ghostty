@@ -15,6 +15,7 @@ const global = @import("../global.zig");
 const input = @import("../input.zig");
 const internal_os = @import("../os/main.zig");
 const renderer = @import("../renderer.zig");
+const termio = @import("../termio.zig");
 const terminal = @import("../terminal/main.zig");
 const terminal_style = @import("../terminal/style.zig");
 const CoreApp = @import("../App.zig");
@@ -3025,6 +3026,34 @@ pub const CAPI = struct {
         };
     }
 
+    /// Fork: export the active screen and up to `scrollback_rows` rows of
+    /// its history as VT bytes, with the output offset they reflect. See
+    /// `termio.Termio.snapshotVt`.
+    ///
+    /// The returned string must be freed by the caller via
+    /// ghostty_string_free. Its ptr is null, and the out parameters are
+    /// untouched, when no snapshot can be taken right now.
+    export fn ghostty_surface_snapshot_vt(
+        surface: *Surface,
+        scrollback_rows: usize,
+        out_offset: *u64,
+        out_cols: *u16,
+        out_rows: *u16,
+    ) String {
+        const snapshot = surface.core_surface.io.snapshotVt(
+            global.alloc(),
+            scrollback_rows,
+        ) catch |err| {
+            log.warn("error taking vt snapshot err={}", .{err});
+            return .empty;
+        };
+
+        out_offset.* = snapshot.offset;
+        out_cols.* = snapshot.cols;
+        out_rows.* = snapshot.rows;
+        return .fromSlice(snapshot.vt);
+    }
+
     /// Returns the PID of the foreground process for the surface PTY.
     export fn ghostty_surface_foreground_pid(surface: *Surface) u64 {
         return surface.core_surface.getProcessInfo(.foreground_pid) orelse 0;
@@ -3191,9 +3220,12 @@ pub const CAPI = struct {
     /// bytes to paired iPhones so the phone can feed identical bytes
     /// into its own libghostty surface, producing a byte-for-byte
     /// matching grid. Upstream candidate.
+    ///
+    /// The callback's last argument is the offset of the slice's first
+    /// byte in the surface's output (see `termio.Termio.output_received`).
     export fn ghostty_surface_set_pty_tee_cb(
         surface: *Surface,
-        cb: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
+        cb: ?termio.Termio.PtyTeeCallback,
         userdata: ?*anyopaque,
     ) void {
         surface.core_surface.io.pty_tee_cb = cb;
