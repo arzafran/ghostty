@@ -8,6 +8,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const oni = @import("oniguruma");
 const Mods = @import("key.zig").Mods;
+const global = @import("../global.zig");
+const url = @import("../config/url.zig");
 
 /// The regular expression that will be used to match the link. Ownership
 /// of this memory is up to the caller. The link will never free this memory.
@@ -51,8 +53,43 @@ pub const Highlight = union(enum) {
     hover_mods: Mods,
 };
 
-/// Returns a new oni.Regex that can be used to match the link.
-pub fn oniRegex(self: *const Link) !oni.Regex {
+// Surface and renderer configurations share the built-in pattern until
+// the last configuration releases it. Oniguruma finishes compiling
+// its instructions before publication. Regions and retry limits belong to
+// each search, so renderer and surface searches don't hold this lock.
+var url_lock: std.Io.Mutex = .init;
+var url_regex: ?struct { re: oni.Regex, references: usize } = null;
+
+/// Pair every successful acquisition with releaseRegex.
+pub fn acquireRegex(self: *const Link) !oni.Regex {
+    if (!std.mem.eql(u8, self.regex, url.regex)) return self.compileRegex();
+    url_lock.lockUncancelable(global.io());
+    defer url_lock.unlock(global.io());
+    if (url_regex) |*shared| {
+        shared.references += 1;
+        return shared.re;
+    }
+    const re = try self.compileRegex();
+    url_regex = .{ .re = re, .references = 1 };
+    return re;
+}
+
+pub fn releaseRegex(re: *oni.Regex) void {
+    {
+        url_lock.lockUncancelable(global.io());
+        defer url_lock.unlock(global.io());
+        if (url_regex) |*shared| {
+            if (shared.re.value == re.value) {
+                shared.references -= 1;
+                if (shared.references > 0) return;
+                url_regex = null;
+            }
+        }
+    }
+    re.deinit();
+}
+
+fn compileRegex(self: *const Link) !oni.Regex {
     return try oni.Regex.init(
         self.regex,
         .{},

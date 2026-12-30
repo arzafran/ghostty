@@ -386,9 +386,10 @@ const DerivedConfig = struct {
         const links = links: {
             var links: std.ArrayList(DerivedConfig.Link) = .empty;
             defer links.deinit(alloc);
+            errdefer for (links.items) |*link| input.Link.releaseRegex(&link.regex);
             for (config.link.links.items) |link| {
-                var regex = try link.oniRegex();
-                errdefer regex.deinit();
+                var regex = try link.acquireRegex();
+                errdefer input.Link.releaseRegex(&regex);
                 try links.append(alloc, .{
                     .regex = regex,
                     .action = link.action,
@@ -399,7 +400,7 @@ const DerivedConfig = struct {
             break :links try links.toOwnedSlice(alloc);
         };
         errdefer {
-            for (links) |*link| link.regex.deinit();
+            for (links) |*link| input.Link.releaseRegex(&link.regex);
             alloc.free(links);
         }
 
@@ -459,7 +460,7 @@ const DerivedConfig = struct {
     }
 
     pub fn deinit(self: *DerivedConfig) void {
-        for (self.links) |*link| link.regex.deinit();
+        for (self.links) |*link| input.Link.releaseRegex(&link.regex);
         self.arena.deinit();
     }
 
@@ -1977,22 +1978,24 @@ pub fn updateConfig(
         break :font_size size;
     });
 
-    // We need to store our configs in a heap-allocated pointer so that
-    // our messages aren't huge.
-    var renderer_message = try rendererpkg.Message.initChangeConfig(self.alloc, config);
-    errdefer renderer_message.deinit();
-    var termio_config_ptr = try self.alloc.create(termio.Termio.DerivedConfig);
-    errdefer self.alloc.destroy(termio_config_ptr);
-    termio_config_ptr.* = try termio.Termio.DerivedConfig.init(self.alloc, config);
-    errdefer termio_config_ptr.deinit();
+    // Both queues own their configurations after the handoff. A later
+    // window action can fail while the renderer is using its matcher.
+    {
+        var renderer_message = try rendererpkg.Message.initChangeConfig(self.alloc, config);
+        errdefer renderer_message.deinit();
+        var termio_config_ptr = try self.alloc.create(termio.Termio.DerivedConfig);
+        errdefer self.alloc.destroy(termio_config_ptr);
+        termio_config_ptr.* = try termio.Termio.DerivedConfig.init(self.alloc, config);
+        errdefer termio_config_ptr.deinit();
 
-    _ = self.renderer_thread.mailbox.push(global.io(), renderer_message, .{ .forever = {} });
-    self.queueIo(.{
-        .change_config = .{
-            .alloc = self.alloc,
-            .ptr = termio_config_ptr,
-        },
-    }, .unlocked);
+        _ = self.renderer_thread.mailbox.push(global.io(), renderer_message, .{ .forever = {} });
+        self.queueIo(.{
+            .change_config = .{
+                .alloc = self.alloc,
+                .ptr = termio_config_ptr,
+            },
+        }, .unlocked);
+    }
 
     // With mailbox messages sent, we have to wake them up so they process it.
     self.queueRender() catch |err| {
