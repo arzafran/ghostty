@@ -197,7 +197,9 @@ pub fn deinit(self: *Thread) void {
         self.compression.deinit();
     self.loop.deinit();
 
-    // Nothing can possibly access the mailbox anymore, destroy it.
+    // Stop may win the race with a configuration reload. Its message still
+    // owns the renderer's link matchers until the renderer adopts them.
+    while (self.mailbox.pop(global.io())) |message| message.deinit();
     self.mailbox.destroy(self.alloc);
 }
 
@@ -459,8 +461,7 @@ fn drainMailbox(self: *Thread) !void {
             .resize => |v| self.renderer.setScreenSize(v),
 
             .change_config => |config| {
-                defer config.alloc.destroy(config.thread);
-                defer config.alloc.destroy(config.impl);
+                defer message.deinit();
                 try self.changeConfig(config.thread);
                 try self.renderer.changeConfig(config.impl);
 

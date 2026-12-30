@@ -19,7 +19,7 @@ pub const Link = struct {
     highlight: inputpkg.Link.Highlight,
 
     pub fn deinit(self: *Link) void {
-        self.regex.deinit();
+        inputpkg.Link.releaseRegex(&self.regex);
     }
 
     /// Returns true if this link's highlight condition matches the given mouse state.
@@ -50,10 +50,11 @@ pub const Set = struct {
     ) !Set {
         var links: std.ArrayList(Link) = .empty;
         defer links.deinit(alloc);
+        errdefer for (links.items) |*link| link.deinit();
 
         for (config) |link| {
-            var regex = try link.oniRegex();
-            errdefer regex.deinit();
+            var regex = try link.acquireRegex();
+            errdefer inputpkg.Link.releaseRegex(&regex);
             try links.append(alloc, .{
                 .regex = regex,
                 .highlight = link.highlight,
@@ -143,6 +144,86 @@ pub const Set = struct {
         }
     }
 };
+
+test "renderCellMap keeps URL and custom links independent across configuration teardown" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    try oni.testing.ensureInit();
+
+    const url = @import("../config/url.zig").regex;
+    const copy = try alloc.dupe(u8, url);
+    defer alloc.free(copy);
+    const config: inputpkg.Link = .{ .regex = url, .action = .{ .open = {} }, .highlight = .{ .always = {} } };
+    var set = try Set.fromConfig(alloc, &.{
+        .{ .regex = copy, .action = .{ .open = {} }, .highlight = .{ .hover = {} } },
+        .{ .regex = "BUG-[0-9]+", .action = .{ .open = {} }, .highlight = .{ .always = {} } },
+    });
+    defer set.deinit(alloc);
+    {
+        var other = try Set.fromConfig(alloc, &.{config});
+        defer other.deinit(alloc);
+        try testing.expect(other.links[0].regex.value == set.links[0].regex.value);
+    }
+
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 48, .rows = 2 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("BUG-42 https://example.com");
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var result: terminal.RenderState.CellSet = .empty;
+    defer result.deinit(alloc);
+    try set.renderCellMap(alloc, &result, &state, null, .{});
+    try testing.expect(result.contains(.{ .x = 0, .y = 0 }));
+    try testing.expect(!result.contains(.{ .x = 7, .y = 0 }));
+    try set.renderCellMap(alloc, &result, &state, .{ .x = 9, .y = 0 }, .{});
+    try testing.expect(result.contains(.{ .x = 7, .y = 0 }));
+    try testing.expect(result.contains(.{ .x = 25, .y = 0 }));
+}
+
+test "renderCellMap concurrent URL searches keep their own regions" {
+    const testing = std.testing;
+    try oni.testing.ensureInit();
+    const config: inputpkg.Link = .{
+        .regex = @import("../config/url.zig").regex,
+        .action = .{ .open = {} },
+        .highlight = .{ .always = {} },
+    };
+    const Search = struct {
+        fn run(link: inputpkg.Link, text: []const u8, start: usize, ok: *bool, ready: *std.Io.Event, peer: *std.Io.Event) void {
+            ready.set(std.testing.io);
+            peer.waitUncancelable(std.testing.io);
+            for (0..64) |_| {
+                var re = link.acquireRegex() catch return;
+                defer inputpkg.Link.releaseRegex(&re);
+                var region = re.search(text, .{}) catch return;
+                defer region.deinit();
+                if (region.starts()[0] != start or region.ends()[0] != text.len) return;
+            }
+            ok.* = true;
+        }
+    };
+    var first = false;
+    var second = false;
+    var ready: std.Io.Event = .unset;
+    var peer: std.Io.Event = .unset;
+    const worker = try std.Thread.spawn(.{}, Search.run, .{ config, "https://example.com/one", 0, &first, &ready, &peer });
+    Search.run(config, "test https://example.org/two", 5, &second, &peer, &ready);
+    worker.join();
+    try testing.expect(first and second);
+}
+
+test "renderCellMap rejects invalid custom patterns after a URL and a custom link" {
+    try oni.testing.ensureInit();
+    try std.testing.expectError(error.EndPatternWithUnmatchedParenthesis, Set.fromConfig(std.testing.allocator, &.{
+        .{ .regex = @import("../config/url.zig").regex, .action = .{ .open = {} }, .highlight = .{ .always = {} } },
+        .{ .regex = "BUG-[0-9]+", .action = .{ .open = {} }, .highlight = .{ .always = {} } },
+        .{ .regex = "(", .action = .{ .open = {} }, .highlight = .{ .always = {} } },
+    }));
+}
 
 test "renderCellMap" {
     const testing = std.testing;

@@ -2264,7 +2264,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
         }
 
-        /// Update the configuration.
+        /// Swap the incoming configuration with the one the caller must free.
+        /// On error the caller still owns exactly one configuration.
         pub fn changeConfig(self: *Self, config: *DerivedConfig) !void {
             self.draw_mutex.lockUncancelable(global.io());
             defer self.draw_mutex.unlock(global.io());
@@ -2313,8 +2314,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const old_blending = self.config.blending;
             const custom_shaders_changed = !self.config.custom_shaders.equal(config.custom_shaders);
 
-            self.config.deinit();
-            self.config = config.*;
+            std.mem.swap(DerivedConfig, &self.config, config);
 
             // If our background image path changed, prepare the new bg image.
             if (bg_image_changed) try self.prepBackgroundImage();
@@ -2325,11 +2325,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Reset our viewport to force a rebuild, in case of a font change.
             self.markDirty();
 
-            const blending_changed = old_blending != config.blending;
+            const blending_changed = old_blending != self.config.blending;
 
             if (blending_changed) {
                 // We update our API's blending mode.
-                self.api.blending = config.blending;
+                self.api.blending = self.config.blending;
                 // And indicate that we need to reinitialize our shaders.
                 self.reinitialize_shaders = true;
                 // And indicate that our swap chain targets need to

@@ -1,0 +1,37 @@
+name: Embedded terminal links
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/embedded-links.yml
+      - src/Surface.zig
+      - src/global.zig
+      - src/config/url.zig
+      - src/input/Link.zig
+      - src/renderer/link.zig
+      - src/renderer/Thread.zig
+      - src/renderer/generic.zig
+      - pkg/oniguruma/**
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    if: github.repository == 'arzafran/ghostty'
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Zig compiler
+        run: |
+          set -euo pipefail
+          archive=zig-x86_64-macos-0.17.0
+          curl -fsSL --retry 3 "https://ziglang.org/download/0.17.0/$archive.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "4f9a1c5269aa17ebda5e6d3c2b89d6cbf36f7d2b22a0306e9ab98f25f95529c6  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Exercise links and terminal snapshots
+        run: zig build test -Dtest-filter=renderCellMap -Dtest-filter="url regex" -Dtest-filter="vt snapshot" --summary all
