@@ -144,6 +144,45 @@ pub const Set = struct {
     }
 };
 
+test "renderCellMap keeps URL and custom links independent across configuration teardown" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    try oni.testing.ensureInit();
+
+    const url = @import("../config/url.zig").regex;
+    const copy = try alloc.dupe(u8, url);
+    defer alloc.free(copy);
+    const config: inputpkg.Link = .{ .regex = url, .action = .{ .open = {} }, .highlight = .{ .always = {} } };
+    var set = try Set.fromConfig(alloc, &.{
+        .{ .regex = copy, .action = .{ .open = {} }, .highlight = .{ .hover = {} } },
+        .{ .regex = "BUG-[0-9]+", .action = .{ .open = {} }, .highlight = .{ .always = {} } },
+    });
+    defer set.deinit(alloc);
+    {
+        var other = try Set.fromConfig(alloc, &.{config});
+        defer other.deinit(alloc);
+        try testing.expect(other.links[0].regex.value == set.links[0].regex.value);
+    }
+
+    var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 48, .rows = 2 });
+    defer t.deinit(alloc);
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("BUG-42 https://example.com");
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var result: terminal.RenderState.CellSet = .empty;
+    defer result.deinit(alloc);
+    try set.renderCellMap(alloc, &result, &state, null, .{});
+    try testing.expect(result.contains(.{ .x = 0, .y = 0 }));
+    try testing.expect(!result.contains(.{ .x = 7, .y = 0 }));
+    try set.renderCellMap(alloc, &result, &state, .{ .x = 9, .y = 0 }, .{});
+    try testing.expect(result.contains(.{ .x = 7, .y = 0 }));
+    try testing.expect(result.contains(.{ .x = 25, .y = 0 }));
+}
+
 test "renderCellMap" {
     const testing = std.testing;
     const alloc = testing.allocator;
